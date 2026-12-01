@@ -51,14 +51,20 @@ const MIME_TYPES = {
 
 function parseArgs(argv) {
   const args = { target: null, outDir: '.consuidesign-verify', jsonOnly: false, waitMs: 0, waitSelector: null };
+  const requireVal = (flag, idx) => {
+    const val = argv[idx + 1];
+    if (!val || val.startsWith('-')) throw new Error(`Missing value for ${flag}`);
+    return val;
+  };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--out' && argv[i + 1]) {
-      args.outDir = argv[++i];
-    } else if (a === '--wait' && argv[i + 1]) {
-      args.waitMs = Math.max(0, Math.min(15000, parseInt(argv[++i], 10) || 0));
-    } else if (a === '--selector' && argv[i + 1]) {
-      args.waitSelector = argv[++i];
+    if (a === '--out') {
+      args.outDir = requireVal('--out', i++);
+    } else if (a === '--wait') {
+      const raw = requireVal('--wait', i++);
+      args.waitMs = Math.max(0, Math.min(15000, parseInt(raw, 10) || 0));
+    } else if (a === '--selector') {
+      args.waitSelector = requireVal('--selector', i++);
     } else if (a === '--json') {
       args.jsonOnly = true;
     } else if (!a.startsWith('-')) {
@@ -114,22 +120,38 @@ function findChrome() {
 
 function startStaticServer(htmlPath) {
   const absFile = path.resolve(htmlPath);
+  if (!fs.existsSync(absFile) || !fs.statSync(absFile).isFile()) {
+    throw new Error(`Target file not found: ${htmlPath}`);
+  }
   const rootDir = path.dirname(absFile);
   const fileName = path.basename(absFile);
 
   return new Promise((resolve, reject) => {
     const server = http.createServer((req, res) => {
-      const reqPath = decodeURIComponent((req.url || '/').split('?')[0]);
+      let reqPath;
+      try {
+        reqPath = decodeURIComponent((req.url || '/').split('?')[0]);
+      } catch {
+        res.writeHead(400);
+        res.end('Bad request');
+        return;
+      }
       const rel = reqPath === '/' ? fileName : reqPath.replace(/^\/+/, '');
       const full = path.resolve(rootDir, rel);
-      if (!full.startsWith(rootDir) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) {
+      const relCheck = path.relative(rootDir, full);
+      if (relCheck.startsWith('..') || path.isAbsolute(relCheck) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) {
         res.writeHead(404);
         res.end('Not found');
         return;
       }
       const ext = path.extname(full).toLowerCase();
       res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
-      fs.createReadStream(full).pipe(res);
+      const stream = fs.createReadStream(full);
+      stream.on('error', () => {
+        if (!res.headersSent) res.writeHead(500);
+        res.end('Read error');
+      });
+      stream.pipe(res);
     });
     server.on('error', reject);
     server.listen(0, '127.0.0.1', () => {
@@ -194,6 +216,12 @@ class CDPClient {
       this.ws.addEventListener('open', resolve, { once: true });
       this.ws.addEventListener('error', reject, { once: true });
     });
+    const rejectAllPending = (reason) => {
+      for (const { reject } of this.pending.values()) reject(new Error(reason));
+      this.pending.clear();
+    };
+    this.ws.addEventListener('close', () => rejectAllPending('CDP WebSocket closed unexpectedly'));
+    this.ws.addEventListener('error', () => rejectAllPending('CDP WebSocket error'));
     this.ws.addEventListener('message', (event) => {
       const msg = JSON.parse(event.data.toString());
       if (msg.id && this.pending.has(msg.id)) {
@@ -279,12 +307,31 @@ const AUDIT_EXPRESSION = `(() => {
     return tag + id + cls + (txt ? ' "' + txt + '"' : '');
   };
 
+  let colorCtx = null;
   const parseColor = (str) => {
     if (!str || str === 'transparent') return [0, 0, 0, 0];
     const m = str.match(/rgba?\\(([^)]+)\\)/);
-    if (!m) return null;
-    const parts = m[1].split(/[\\s,/]+/).filter(Boolean).map(Number);
-    return [parts[0] || 0, parts[1] || 0, parts[2] || 0, parts.length >= 4 ? parts[3] : 1];
+    if (m) {
+      const parts = m[1].split(/[\\s,/]+/).filter(Boolean).map(Number);
+      return [parts[0] || 0, parts[1] || 0, parts[2] || 0, parts.length >= 4 ? parts[3] : 1];
+    }
+    // CSS Color 4 fallback (oklch, oklab, color(srgb ...), lab, lch, etc.) via 1x1 canvas
+    try {
+      if (!colorCtx) {
+        const c = document.createElement('canvas');
+        c.width = 1;
+        c.height = 1;
+        colorCtx = c.getContext('2d', { willReadFrequently: true });
+      }
+      if (!colorCtx) return null;
+      colorCtx.clearRect(0, 0, 1, 1);
+      colorCtx.fillStyle = str;
+      colorCtx.fillRect(0, 0, 1, 1);
+      const d = colorCtx.getImageData(0, 0, 1, 1).data;
+      return [d[0], d[1], d[2], d[3] / 255];
+    } catch {
+      return null;
+    }
   };
 
   const blend = (fg, bg) => {
@@ -394,7 +441,7 @@ const AUDIT_EXPRESSION = `(() => {
   const distortedImages = [];
   for (const img of document.querySelectorAll('img')) {
     if (!isVisible(img)) continue;
-    if (img.complete && img.naturalWidth === 0) {
+    if (!img.complete || img.naturalWidth === 0) {
       brokenImages.push(img.src || describe(img));
     } else if (img.naturalWidth > 0 && img.naturalHeight > 0) {
       const style = getComputedStyle(img);
@@ -464,7 +511,7 @@ const AUDIT_EXPRESSION = `(() => {
     const r = el.getBoundingClientRect();
     const cxVp = r.left + r.width / 2;
     const cyVp = r.top + r.height / 2;
-    if (cxVp >= 0 && cxVp <= vw && cyVp >= 0 && cyVp <= vh) {
+    if (cxVp >= 1 && cxVp < vw - 1 && cyVp >= 1 && cyVp < vh - 1) {
       const stack = document.elementsFromPoint(cxVp, cyVp);
       const startIdx = stack.indexOf(el);
       const behind = startIdx >= 0 ? stack.slice(startIdx + 1) : [];
@@ -646,6 +693,8 @@ async function auditViewport(client, sessionId, url, name, width, height, opts, 
   const { isMobile = false, captureMid = false, captureSlices = false, waitMs = 0, waitSelector = null } = opts;
   const consoleErrors = [];
   const pageErrors = [];
+  const failedResources = [];
+  const criticalTypes = new Set(['Document', 'Stylesheet', 'Script', 'Font']);
 
   const onConsole = (params, sid) => {
     if (sid !== sessionId) return;
@@ -658,10 +707,28 @@ async function auditViewport(client, sessionId, url, name, width, height, opts, 
     if (sid !== sessionId) return;
     pageErrors.push(params.exceptionDetails?.text || 'Uncaught exception');
   };
+  const onResponse = (params, sid) => {
+    if (sid !== sessionId) return;
+    const status = params.response?.status || 0;
+    const type = params.type || '';
+    const resUrl = params.response?.url || '';
+    if (status >= 400 && criticalTypes.has(type) && !resUrl.endsWith('/favicon.ico')) {
+      failedResources.push(`${type} HTTP ${status}: ${resUrl}`);
+    }
+  };
+  const onLoadFailed = (params, sid) => {
+    if (sid !== sessionId || params.canceled) return;
+    const type = params.type || '';
+    if (criticalTypes.has(type)) {
+      failedResources.push(`${type} failed: ${params.errorText || 'load error'}`);
+    }
+  };
 
   let onLoad = null;
   client.on('Runtime.consoleAPICalled', onConsole);
   client.on('Runtime.exceptionThrown', onException);
+  client.on('Network.responseReceived', onResponse);
+  client.on('Network.loadingFailed', onLoadFailed);
 
   try {
     await client.send('Emulation.setDeviceMetricsOverride', {
@@ -679,8 +746,19 @@ async function auditViewport(client, sessionId, url, name, width, height, opts, 
       client.on('Page.loadEventFired', onLoad);
     });
 
-    await client.send('Page.navigate', { url }, sessionId);
+    const navRes = await client.send('Page.navigate', { url }, sessionId);
+    if (navRes?.errorText) {
+      throw new Error(`Navigation failed (${navRes.errorText}): ${url}`);
+    }
     await Promise.race([loaded, new Promise((r) => setTimeout(r, 8000))]);
+
+    const hrefCheck = await client.send('Runtime.evaluate', {
+      expression: 'location.href',
+      returnByValue: true,
+    }, sessionId);
+    if (typeof hrefCheck?.result?.value === 'string' && hrefCheck.result.value.startsWith('chrome-error://')) {
+      throw new Error(`Page failed to load (Chromium error page): ${url}`);
+    }
 
     await client.send('Runtime.evaluate', {
       expression: `(async () => {
@@ -736,6 +814,9 @@ async function auditViewport(client, sessionId, url, name, width, height, opts, 
       expression: AUDIT_EXPRESSION,
       returnByValue: true,
     }, sessionId);
+    if (evalRes.exceptionDetails) {
+      throw new Error(`Audit script failed: ${evalRes.exceptionDetails.text || 'unknown error'}`);
+    }
     const audit = evalRes.result.value;
 
     // Capture full-page in clean <=3600px slices (avoids Chromium 8192px texture wrap bug)
@@ -766,11 +847,14 @@ async function auditViewport(client, sessionId, url, name, width, height, opts, 
       ...audit,
       consoleErrors,
       pageErrors,
+      failedResources,
       screenshots,
     };
   } finally {
     client.off('Runtime.consoleAPICalled', onConsole);
     client.off('Runtime.exceptionThrown', onException);
+    client.off('Network.responseReceived', onResponse);
+    client.off('Network.loadingFailed', onLoadFailed);
     if (onLoad) client.off('Page.loadEventFired', onLoad);
   }
 }
@@ -803,6 +887,9 @@ function summarize(results) {
     if (r.consoleErrors.length || r.pageErrors.length) {
       fails.push(`[${vp}] ${r.consoleErrors.length + r.pageErrors.length} runtime/console error(s)`);
     }
+    if (r.failedResources && r.failedResources.length) {
+      fails.push(`[${vp}] ${r.failedResources.length} failed critical resource(s): ${r.failedResources.slice(0, 2).join('; ')}`);
+    }
     const failTaps = r.tapTargets.filter((t) => t.severity === 'fail');
     const warnTaps = r.tapTargets.filter((t) => t.severity === 'warn');
     if (failTaps.length) fails.push(`[${vp}] ${failTaps.length} tap target(s) under 34px`);
@@ -817,8 +904,10 @@ async function main() {
     process.exit(2);
   }
   let chromeProc = null;
+  let tempUserDataDir = null;
   const watchdog = setTimeout(() => {
     try { if (chromeProc) chromeProc.kill('SIGKILL'); } catch {}
+    try { if (tempUserDataDir) fs.rmSync(tempUserDataDir, { recursive: true, force: true }); } catch {}
     console.error('CONSUIDESIGN VERIFY: TIMEOUT after 180s. The page never finished loading; no usable result. Try another URL.');
     process.exit(2);
   }, 180000);
@@ -830,17 +919,18 @@ async function main() {
     process.exit(2);
   }
 
-  fs.mkdirSync(args.outDir, { recursive: true });
   let staticSrv = null;
   let targetUrl = args.target;
   if (!/^https?:\/\//i.test(args.target)) {
     staticSrv = await startStaticServer(args.target);
     targetUrl = staticSrv.url;
   }
+  fs.mkdirSync(args.outDir, { recursive: true });
 
   const chromeBin = findChrome();
   const { proc, wsUrl, userDataDir } = await launchChrome(chromeBin);
   chromeProc = proc;
+  tempUserDataDir = userDataDir;
   const client = new CDPClient(wsUrl);
 
   try {
@@ -849,6 +939,7 @@ async function main() {
     const { sessionId } = await client.send('Target.attachToTarget', { targetId, flatten: true });
     await client.send('Page.enable', {}, sessionId);
     await client.send('Runtime.enable', {}, sessionId);
+    await client.send('Network.enable', {}, sessionId);
 
     const sharedWait = { waitMs: args.waitMs, waitSelector: args.waitSelector };
     const desktop = await auditViewport(client, sessionId, targetUrl, 'desktop', 1440, 900, { isMobile: false, captureMid: true, captureSlices: true, ...sharedWait }, args.outDir);

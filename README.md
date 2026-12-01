@@ -59,8 +59,10 @@ node scripts/verify.mjs http://localhost:3000 --selector "main" --wait 500 --out
 - WCAG 2.1 text contrast (with alpha-composited ancestor & painted backdrop checks; text over images/gradients flagged as eye-check `WARN`)
 - Sections stuck at `opacity: 0` after a full scroll walk
 - Clipped text, unlabeled controls, clickable non-semantic `div`s, and mobile tap target sizes
-- `transition: all`, console/runtime errors, tool credits, and AI-slop copy
+- `transition: all`, console/runtime errors, failed CSS/JS/font loads (`HTTP >= 400`), tool credits, and AI-slop copy
 - Captures fold/mid PNGs plus clean `≤3600px` full-page slices (avoiding Chromium's >8,192px wrap bug)
+
+Exit codes: `0` = PASS, `1` = audit FAIL, `2` = tool/navigation/input error.
 
 ## License
 
